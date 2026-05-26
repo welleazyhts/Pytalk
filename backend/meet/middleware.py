@@ -64,13 +64,18 @@ class RateLimitMiddleware(MiddlewareMixin):
     """
 
     def get_client_ip(self, request):
-        """Get client IP address, considering proxies"""
-        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            ip = x_forwarded_for.split(',')[0].strip()
-        else:
-            ip = request.META.get('REMOTE_ADDR')
-        return ip
+        """Get client IP address.
+
+        Only trusts X-Forwarded-For when TRUST_FORWARDED_FOR is enabled
+        (i.e., this app sits behind a known reverse proxy that sets it).
+        Otherwise the header is spoofable and would let any client share/poison
+        another user's rate-limit bucket.
+        """
+        if getattr(settings, 'TRUST_FORWARDED_FOR', False):
+            x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
+            if x_forwarded_for:
+                return x_forwarded_for.split(',')[0].strip()
+        return request.META.get('REMOTE_ADDR')
 
     def get_rate_limit_key(self, request, key_type='general'):
         """Generate a unique key for rate limiting"""
@@ -81,40 +86,70 @@ class RateLimitMiddleware(MiddlewareMixin):
             return f'ratelimit:api:{ip}'
         return f'ratelimit:general:{ip}'
 
-    def is_rate_limited(self, key, max_requests, window_seconds):
-        """Check rate limit using atomic Redis INCR + EXPIRE (distributed-safe)"""
+    def _get_ttl(self, key, default):
+        """Return remaining TTL in seconds, falling back to `default` on any error
+        or on cache backends (e.g. locmem) that don't expose TTL."""
+        try:
+            ttl = cache.ttl(key)
+            if isinstance(ttl, (int, float)) and ttl > 0:
+                return int(ttl)
+        except Exception:
+            pass
+        return default
+
+    def _current_count(self, key):
+        """Return the current counter value without incrementing it."""
+        try:
+            return cache.get(key) or 0
+        except Exception:
+            return 0
+
+    def _increment(self, key, window_seconds):
+        """Atomically increment the counter and ensure it has a TTL."""
         try:
             try:
                 new_count = cache.incr(key)
             except ValueError:
-                # Key doesn't exist yet — set it with TTL
                 cache.set(key, 1, window_seconds)
-                return False
-            # Set expiry on first increment (new_count == 1 handled above via ValueError)
+                return 1
             if new_count == 1:
-                cache.expire(key, window_seconds)
-            return new_count > max_requests
+                try:
+                    cache.expire(key, window_seconds)
+                except Exception:
+                    pass
+            return new_count
         except Exception:
-            # If Redis is down, allow the request (fail open)
-            return False
+            return 0
+
+    def is_rate_limited(self, key, max_requests, window_seconds):
+        """Check rate limit using atomic Redis INCR + EXPIRE (distributed-safe).
+
+        Increments the counter as part of the check — use for endpoints
+        where every request should count (API, room ops, schedule).
+        """
+        new_count = self._increment(key, window_seconds)
+        return new_count > max_requests
 
     def process_request(self, request):
         if not getattr(settings, 'RATE_LIMIT_ENABLED', True):
             return None
 
-        # Login endpoint rate limiting
+        # Login endpoint rate limiting — check only (do NOT increment here).
+        # The counter is bumped in process_response on FAILED logins only,
+        # so successful logins don't burn attempts.
         if request.path == '/user/login/' and request.method == 'POST':
             key = self.get_rate_limit_key(request, 'login')
             max_attempts = getattr(settings, 'RATE_LIMIT_LOGIN_ATTEMPTS', 5)
             window = getattr(settings, 'RATE_LIMIT_LOGIN_WINDOW', 300)
 
-            if self.is_rate_limited(key, max_attempts, window):
+            if self._current_count(key) >= max_attempts:
+                retry_after = self._get_ttl(key, window)
                 security_logger.warning(
                     f'Rate limit exceeded for login from {self.get_client_ip(request)}'
                 )
                 return JsonResponse({
                     'error': 'Too many login attempts. Please try again later.',
-                    'retry_after': window
+                    'retry_after': retry_after
                 }, status=429)
 
         # API rate limiting
@@ -129,7 +164,7 @@ class RateLimitMiddleware(MiddlewareMixin):
                 )
                 return JsonResponse({
                     'error': 'Rate limit exceeded. Please slow down.',
-                    'retry_after': window
+                    'retry_after': self._get_ttl(key, window)
                 }, status=429)
 
         # Meeting room POST operations
@@ -154,7 +189,7 @@ class RateLimitMiddleware(MiddlewareMixin):
                 )
                 return JsonResponse({
                     'error': 'Rate limit exceeded. Please slow down.',
-                    'retry_after': window
+                    'retry_after': self._get_ttl(key, window)
                 }, status=429)
 
         # Meeting scheduling
@@ -163,10 +198,26 @@ class RateLimitMiddleware(MiddlewareMixin):
             if self.is_rate_limited(key, 20, 3600):
                 return JsonResponse({
                     'error': 'Too many meetings scheduled. Please try again later.',
-                    'retry_after': 3600
+                    'retry_after': self._get_ttl(key, 3600)
                 }, status=429)
 
         return None
+
+    def process_response(self, request, response):
+        # Count failed login attempts only. The login view returns 302 on
+        # success (redirect to home/next/subdomain) and 200 on failure
+        # (re-renders the form with an error). So treat anything other than
+        # a 3xx redirect as a failed attempt.
+        if (
+            getattr(settings, 'RATE_LIMIT_ENABLED', True)
+            and request.path == '/user/login/'
+            and request.method == 'POST'
+            and not (300 <= response.status_code < 400)
+        ):
+            key = self.get_rate_limit_key(request, 'login')
+            window = getattr(settings, 'RATE_LIMIT_LOGIN_WINDOW', 300)
+            self._increment(key, window)
+        return response
 
 
 class SessionSecurityMiddleware(MiddlewareMixin):

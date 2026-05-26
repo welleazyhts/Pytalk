@@ -50,6 +50,11 @@ if PRODUCTION:
 else:
     SECURE_SSL_REDIRECT = False
 
+# Trust X-Forwarded-For for client-IP detection (rate limiting, session binding).
+# Default: trust in production (behind nginx), don't trust in dev (header is spoofable
+# when there's no proxy in front). Override with TRUST_FORWARDED_FOR=True/False.
+TRUST_FORWARDED_FOR = os.getenv('TRUST_FORWARDED_FOR', str(PRODUCTION)) == 'True'
+
 # ==================== COOKIE SECURITY ====================
 SESSION_COOKIE_SECURE = PRODUCTION  # Only send cookies over HTTPS in production
 SESSION_COOKIE_HTTPONLY = True  # Prevent JavaScript access to session cookie
